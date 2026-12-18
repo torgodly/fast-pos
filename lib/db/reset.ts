@@ -79,13 +79,11 @@ export function applyPartialReset(options: ResetOptions) {
   }
 
   if (options.inventory) {
-    sqlite.exec("DELETE FROM item_ingredients");
     sqlite.exec("DELETE FROM item_movements");
     sqlite.exec("DELETE FROM ingredient_movements");
     sqlite.exec("DELETE FROM purchase_invoice_lines");
     sqlite.exec("DELETE FROM purchase_invoices");
-    sqlite.exec("DELETE FROM ingredients");
-    sqlite.exec("DELETE FROM suppliers");
+    sqlite.exec("UPDATE ingredients SET stock_base = 0");
     sqlite.exec("UPDATE items SET stock_base = 0");
   }
 

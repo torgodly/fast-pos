@@ -8,6 +8,7 @@ export type UnitLike = {
 
 export type MovementKind =
   | "purchase"
+  | "purchase_edit"
   | "sale"
   | "adjust"
   | "invoice_edit"
@@ -15,6 +16,7 @@ export type MovementKind =
 
 export const MOVEMENT_KIND_LABELS: Record<MovementKind, string> = {
   purchase: "شراء",
+  purchase_edit: "تعديل مشتريات",
   sale: "بيع",
   adjust: "تعديل يدوي",
   invoice_edit: "تعديل فاتورة",

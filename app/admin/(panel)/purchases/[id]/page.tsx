@@ -10,12 +10,14 @@ import {
 } from "lucide-react";
 import { notFound } from "next/navigation";
 import { requireAdmin } from "@/app/actions/auth";
+import { EditPurchaseInvoiceButton } from "@/components/admin/EditPurchaseInvoiceButton";
 import { db } from "@/lib/db";
 import {
   purchaseInvoiceLines,
   purchaseInvoices,
   suppliers,
 } from "@/lib/db/schema";
+import { loadPurchaseFormOptions } from "@/lib/inventory/purchase-options";
 import {
   baseToQuantity,
   formatBaseQuantity,
@@ -66,6 +68,8 @@ export default async function AdminPurchaseInvoicePage({
       totalCost: purchaseInvoices.totalCost,
       createdByName: purchaseInvoices.createdByName,
       createdAt: purchaseInvoices.createdAt,
+      updatedByName: purchaseInvoices.updatedByName,
+      updatedAt: purchaseInvoices.updatedAt,
     })
     .from(purchaseInvoices)
     .leftJoin(suppliers, eq(purchaseInvoices.supplierId, suppliers.id))
@@ -79,6 +83,25 @@ export default async function AdminPurchaseInvoicePage({
     .where(eq(purchaseInvoiceLines.invoiceId, invoiceId))
     .orderBy(asc(purchaseInvoiceLines.id))
     .all();
+
+  const formOptions = loadPurchaseFormOptions();
+  const initialDraft = {
+    supplierId: invoice.supplierId ? String(invoice.supplierId) : "",
+    invoiceNumber: invoice.invoiceNumber ?? "",
+    note: invoice.note ?? "",
+    lines: lines.map((line) => {
+      const unit = lineUnit(line);
+      return {
+        targetKey:
+          line.ingredientId != null
+            ? `ingredient:${line.ingredientId}`
+            : `item:${line.itemId}`,
+        qty: formatQty(baseToQuantity(line.qtyBase, unit.factorToBase)),
+        unitId: line.unitId ? String(line.unitId) : "",
+        unitPrice: String(line.unitPrice),
+      };
+    }),
+  };
 
   return (
     <div className="space-y-7">
@@ -96,15 +119,30 @@ export default async function AdminPurchaseInvoicePage({
                 ? `رقم المورد: ${invoice.invoiceNumber}`
                 : "بدون رقم مورد"}
             </p>
+            {invoice.updatedAt ? (
+              <p className="mt-1 text-xs font-bold text-base-content/40">
+                آخر تعديل: {invoice.updatedByName ?? "—"} · {invoice.updatedAt}
+              </p>
+            ) : null}
           </div>
         </div>
-        <Link
-          href="/admin/purchases"
-          className="btn btn-ghost btn-sm gap-1.5 rounded-xl"
-        >
-          <ArrowRight className="size-4" />
-          كل الفواتير
-        </Link>
+        <div className="flex items-center gap-2">
+          <EditPurchaseInvoiceButton
+            invoiceId={invoice.id}
+            initial={initialDraft}
+            suppliers={formOptions.suppliers}
+            ingredients={formOptions.ingredients}
+            trackedItems={formOptions.trackedItems}
+            units={formOptions.units}
+          />
+          <Link
+            href="/admin/purchases"
+            className="btn btn-ghost btn-sm gap-1.5 rounded-xl"
+          >
+            <ArrowRight className="size-4" />
+            كل الفواتير
+          </Link>
+        </div>
       </div>
 
       <section className="premium-card card">

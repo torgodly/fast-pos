@@ -7,6 +7,7 @@ import {
   receivePurchaseInvoice as receivePurchaseInvoiceCore,
   reconsumeForRestoredOrder as reconsumeForRestoredOrderCore,
   returnForCancelledPaidOrder as returnForCancelledPaidOrderCore,
+  updatePurchaseInvoice as updatePurchaseInvoiceCore,
   type ConsumptionResult,
   type InventoryUser,
   type InvoiceDelta,
@@ -21,6 +22,13 @@ function ctx() {
 
 export function receivePurchaseInvoice(input: PurchaseInvoiceInput) {
   return receivePurchaseInvoiceCore(ctx(), input);
+}
+
+export function updatePurchaseInvoice(
+  invoiceId: number,
+  input: PurchaseInvoiceInput,
+) {
+  return updatePurchaseInvoiceCore(ctx(), invoiceId, input);
 }
 
 export function consumeForPaidOrder(orderId: number, user: InventoryUser) {

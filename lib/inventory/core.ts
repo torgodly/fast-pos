@@ -25,6 +25,7 @@ import {
   type InsufficientStock,
   type UnitKind,
 } from "./rules";
+import { nowSqlTripoli } from "@/lib/time/tripoli";
 
 export type InventoryDbContext = {
   db: BetterSQLite3Database<typeof schema>;
@@ -497,17 +498,13 @@ type ResolvedPurchaseLine = PurchaseLineInput & {
   factorToBase: number;
 };
 
-export function receivePurchaseInvoice(
+function normalizePurchaseLines(
   ctx: InventoryDbContext,
-  input: PurchaseInvoiceInput,
-): { invoiceId: number; totalCost: number } {
-  if (input.lines.length === 0) {
-    throw new Error("أضف بنداً واحداً على الأقل");
-  }
-
+  lines: PurchaseLineInput[],
+): ResolvedPurchaseLine[] {
   const unitIds = [
     ...new Set(
-      input.lines
+      lines
         .map((line) => Number(line.unitId))
         .filter((id) => Number.isInteger(id) && id > 0),
     ),
@@ -521,14 +518,14 @@ export function receivePurchaseInvoice(
 
   const ingredientIds = [
     ...new Set(
-      input.lines
+      lines
         .filter((line) => line.targetType === "ingredient")
         .map((line) => Number(line.targetId)),
     ),
   ];
   const itemIds = [
     ...new Set(
-      input.lines
+      lines
         .filter((line) => line.targetType === "item")
         .map((line) => Number(line.targetId)),
     ),
@@ -536,7 +533,7 @@ export function receivePurchaseInvoice(
   const ingredientRows = loadIngredientRows(ctx, ingredientIds);
   const itemRows = loadItemStockRows(ctx, itemIds);
 
-  const normalized: ResolvedPurchaseLine[] = input.lines.map((line) => {
+  return lines.map((line) => {
     const qty = Number(line.qty);
     const unitPrice = Number(line.unitPrice);
     const targetId = Number(line.targetId);
@@ -600,10 +597,24 @@ export function receivePurchaseInvoice(
       factorToBase: unit.factorToBase,
     };
   });
+}
 
-  const totalCost = roundMoney(
+function purchaseTotal(normalized: ResolvedPurchaseLine[]) {
+  return roundMoney(
     normalized.reduce((sum, line) => sum + lineCost(line.qty, line.unitPrice), 0),
   );
+}
+
+export function receivePurchaseInvoice(
+  ctx: InventoryDbContext,
+  input: PurchaseInvoiceInput,
+): { invoiceId: number; totalCost: number } {
+  if (input.lines.length === 0) {
+    throw new Error("أضف بنداً واحداً على الأقل");
+  }
+
+  const normalized = normalizePurchaseLines(ctx, input.lines);
+  const totalCost = purchaseTotal(normalized);
 
   return ctx.sqlite.transaction(() => {
     const invoice = ctx.db
@@ -664,6 +675,160 @@ export function receivePurchaseInvoice(
     }
 
     return { invoiceId: invoice.id, totalCost };
+  })();
+}
+
+type TargetTotal = {
+  qtyBase: number;
+  name: string;
+  unit: UnitSnapshot;
+};
+
+function purchaseTargetKey(
+  targetType: "ingredient" | "item",
+  targetId: number,
+) {
+  return `${targetType}:${targetId}`;
+}
+
+export function updatePurchaseInvoice(
+  ctx: InventoryDbContext,
+  invoiceId: number,
+  input: PurchaseInvoiceInput,
+): { invoiceId: number; totalCost: number } {
+  if (!Number.isInteger(invoiceId) || invoiceId <= 0) {
+    throw new Error("الفاتورة غير موجودة");
+  }
+  if (input.lines.length === 0) {
+    throw new Error("أضف بنداً واحداً على الأقل");
+  }
+
+  return ctx.sqlite.transaction(() => {
+    const invoice = ctx.db
+      .select()
+      .from(purchaseInvoices)
+      .where(eq(purchaseInvoices.id, invoiceId))
+      .get();
+    if (!invoice) throw new Error("الفاتورة غير موجودة");
+
+    const oldLines = ctx.db
+      .select()
+      .from(purchaseInvoiceLines)
+      .where(eq(purchaseInvoiceLines.invoiceId, invoiceId))
+      .all();
+    const normalized = normalizePurchaseLines(ctx, input.lines);
+    const totalCost = purchaseTotal(normalized);
+    const note = input.invoiceNumber?.trim() || "تعديل فاتورة مشتريات";
+
+    const before = new Map<string, TargetTotal>();
+    for (const line of oldLines) {
+      const targetType = line.ingredientId != null ? "ingredient" : "item";
+      const targetId = line.ingredientId ?? line.itemId;
+      if (targetId == null) continue;
+      const key = purchaseTargetKey(targetType, targetId);
+      const current = before.get(key);
+      before.set(key, {
+        qtyBase: (current?.qtyBase ?? 0) + line.qtyBase,
+        name: line.targetName,
+        unit: unitSnapshot(
+          line.unitName,
+          line.unitKind,
+          line.factorToBase,
+          targetType === "item" ? "count" : "weight",
+        ),
+      });
+    }
+
+    const after = new Map<string, TargetTotal>();
+    for (const line of normalized) {
+      const targetType = line.ingredientId != null ? "ingredient" : "item";
+      const targetId = (line.ingredientId ?? line.itemId)!;
+      const key = purchaseTargetKey(targetType, targetId);
+      const current = after.get(key);
+      after.set(key, {
+        qtyBase: (current?.qtyBase ?? 0) + line.qtyBase,
+        name: line.targetName,
+        unit: {
+          unitName: line.unitName,
+          unitKind: line.unitKind,
+          factorToBase: line.factorToBase,
+        },
+      });
+    }
+
+    ctx.db
+      .delete(purchaseInvoiceLines)
+      .where(eq(purchaseInvoiceLines.invoiceId, invoiceId))
+      .run();
+
+    for (const line of normalized) {
+      ctx.db
+        .insert(purchaseInvoiceLines)
+        .values({
+          invoiceId,
+          ingredientId: line.ingredientId,
+          itemId: line.itemId,
+          targetName: line.targetName,
+          qtyBase: line.qtyBase,
+          unitId: line.unitId,
+          unitName: line.unitName,
+          unitKind: line.unitKind,
+          factorToBase: line.factorToBase,
+          unitPrice: line.unitPrice,
+          lineTotal: lineCost(line.qty, line.unitPrice),
+        })
+        .run();
+    }
+
+    ctx.db
+      .update(purchaseInvoices)
+      .set({
+        supplierId: input.supplierId ?? null,
+        invoiceNumber: input.invoiceNumber?.trim() || null,
+        note: input.note?.trim() || null,
+        totalCost,
+        updatedBy: input.user.userId,
+        updatedByName: input.user.name,
+        updatedAt: nowSqlTripoli(),
+      })
+      .where(eq(purchaseInvoices.id, invoiceId))
+      .run();
+
+    const keys = new Set([...before.keys(), ...after.keys()]);
+    for (const key of keys) {
+      const oldTotal = before.get(key);
+      const newTotal = after.get(key);
+      const deltaQty = (newTotal?.qtyBase ?? 0) - (oldTotal?.qtyBase ?? 0);
+      if (deltaQty === 0) continue;
+      const [targetType, rawId] = key.split(":");
+      const targetId = Number(rawId);
+      if (targetType === "ingredient") {
+        addIngredientStock(ctx, targetId, deltaQty);
+        writeIngredientMovement(ctx, {
+          ingredientId: targetId,
+          ingredientName: (newTotal ?? oldTotal)!.name,
+          deltaBase: deltaQty,
+          kind: "purchase_edit",
+          invoiceId,
+          user: input.user,
+          note,
+        });
+      } else {
+        addItemStock(ctx, targetId, deltaQty);
+        writeItemMovement(ctx, {
+          itemId: targetId,
+          itemName: (newTotal ?? oldTotal)!.name,
+          deltaBase: deltaQty,
+          kind: "purchase_edit",
+          unit: (newTotal ?? oldTotal)!.unit,
+          invoiceId,
+          user: input.user,
+          note,
+        });
+      }
+    }
+
+    return { invoiceId, totalCost };
   })();
 }
 

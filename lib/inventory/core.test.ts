@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as schema from "@/lib/db/schema";
@@ -11,8 +11,10 @@ import {
   receivePurchaseInvoice,
   reconsumeForRestoredOrder,
   returnForCancelledPaidOrder,
+  updatePurchaseInvoice,
   type InventoryUser,
 } from "./core";
+import { nowSqlTripoli } from "@/lib/time/tripoli";
 
 function createMemoryDb() {
   const sqlite = new Database(":memory:");
@@ -64,7 +66,10 @@ function createMemoryDb() {
       total_cost REAL NOT NULL DEFAULT 0,
       created_by INTEGER,
       created_by_name TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER,
+      updated_by_name TEXT,
+      updated_at TEXT
     );
     CREATE TABLE purchase_invoice_lines (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -498,5 +503,332 @@ describe("inventory core (memory db)", () => {
     expect(movements[0]!.kind).toBe("sale");
     expect(movements[0]!.deltaBase).toBe(-3);
     expect(movements[0]!.unitName).toBe("حبة");
+  });
+
+  it("updates an invoice header and lines while applying stock deltas", () => {
+    const supplier = db
+      .insert(schema.suppliers)
+      .values({ name: "مورد جديد", active: true })
+      .returning()
+      .get();
+    const created = receivePurchaseInvoice(
+      { db, sqlite },
+      {
+        supplierId: null,
+        invoiceNumber: "INV-1",
+        note: "قديمة",
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 2,
+            unitId: kiloId,
+            unitPrice: 30,
+          },
+        ],
+        user,
+      },
+    );
+    expect(ingredientStockBase()).toBe(12_000);
+
+    const stampBefore = nowSqlTripoli();
+    const result = updatePurchaseInvoice({ db, sqlite }, created.invoiceId, {
+      supplierId: supplier.id,
+      invoiceNumber: "INV-1-B",
+      note: "مصححة",
+      lines: [
+        {
+          targetType: "ingredient",
+          targetId: ingredientId,
+          qty: 3,
+          unitId: kiloId,
+          unitPrice: 25,
+        },
+      ],
+      user,
+    });
+    const stampAfter = nowSqlTripoli();
+
+    expect(result).toEqual({ invoiceId: created.invoiceId, totalCost: 75 });
+    expect(ingredientStockBase()).toBe(13_000);
+
+    const invoice = db
+      .select()
+      .from(schema.purchaseInvoices)
+      .where(eq(schema.purchaseInvoices.id, created.invoiceId))
+      .get()!;
+    expect(invoice.supplierId).toBe(supplier.id);
+    expect(invoice.invoiceNumber).toBe("INV-1-B");
+    expect(invoice.note).toBe("مصححة");
+    expect(invoice.totalCost).toBe(75);
+    expect(invoice.createdByName).toBe("مدير");
+
+    const lines = db
+      .select()
+      .from(schema.purchaseInvoiceLines)
+      .where(eq(schema.purchaseInvoiceLines.invoiceId, created.invoiceId))
+      .all();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.qtyBase).toBe(3_000);
+    expect(lines[0]!.unitPrice).toBe(25);
+
+    const edits = db
+      .select()
+      .from(schema.ingredientMovements)
+      .where(
+        and(
+          eq(schema.ingredientMovements.invoiceId, created.invoiceId),
+          eq(schema.ingredientMovements.kind, "purchase_edit"),
+        ),
+      )
+      .all();
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.deltaBase).toBe(1_000);
+    expect(edits[0]!.userName).toBe("مدير");
+
+    const header = sqlite
+      .prepare(
+        "SELECT updated_by, updated_by_name, updated_at FROM purchase_invoices WHERE id = ?",
+      )
+      .get(created.invoiceId) as {
+      updated_by: number;
+      updated_by_name: string;
+      updated_at: string;
+    };
+    expect(header.updated_by).toBe(user.userId);
+    expect(header.updated_by_name).toBe("مدير");
+    expect(
+      header.updated_at >= stampBefore && header.updated_at <= stampAfter,
+    ).toBe(true);
+  });
+
+  it("reduces stock when invoice quantities are lowered", () => {
+    const created = receivePurchaseInvoice(
+      { db, sqlite },
+      {
+        supplierId: null,
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 2,
+            unitId: kiloId,
+            unitPrice: 30,
+          },
+        ],
+        user,
+      },
+    );
+
+    updatePurchaseInvoice({ db, sqlite }, created.invoiceId, {
+      supplierId: null,
+      lines: [
+        {
+          targetType: "ingredient",
+          targetId: ingredientId,
+          qty: 1,
+          unitId: kiloId,
+          unitPrice: 30,
+        },
+      ],
+      user,
+    });
+
+    expect(ingredientStockBase()).toBe(11_000);
+    const edits = db
+      .select()
+      .from(schema.ingredientMovements)
+      .where(
+        and(
+          eq(schema.ingredientMovements.invoiceId, created.invoiceId),
+          eq(schema.ingredientMovements.kind, "purchase_edit"),
+        ),
+      )
+      .all();
+    expect(edits.map((row) => row.deltaBase)).toEqual([-1_000]);
+  });
+
+  it("switches a line target and moves stock between ingredient and item", () => {
+    const cola = db
+      .insert(schema.items)
+      .values({
+        name: "كولا",
+        price: 2,
+        categoryId: 1,
+        unitId: pieceId,
+        trackStock: true,
+        stockBase: 5,
+        lowStockBase: 0,
+        active: true,
+      })
+      .returning()
+      .get();
+    const created = receivePurchaseInvoice(
+      { db, sqlite },
+      {
+        supplierId: null,
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 1,
+            unitId: kiloId,
+            unitPrice: 30,
+          },
+        ],
+        user,
+      },
+    );
+
+    updatePurchaseInvoice({ db, sqlite }, created.invoiceId, {
+      supplierId: null,
+      lines: [
+        {
+          targetType: "item",
+          targetId: cola.id,
+          qty: 3,
+          unitId: pieceId,
+          unitPrice: 2,
+        },
+      ],
+      user,
+    });
+
+    expect(ingredientStockBase()).toBe(10_000);
+    expect(
+      db
+        .select({ stockBase: schema.items.stockBase })
+        .from(schema.items)
+        .where(eq(schema.items.id, cola.id))
+        .get()!.stockBase,
+    ).toBe(8);
+
+    const ingredientEdits = db
+      .select()
+      .from(schema.ingredientMovements)
+      .where(
+        and(
+          eq(schema.ingredientMovements.invoiceId, created.invoiceId),
+          eq(schema.ingredientMovements.kind, "purchase_edit"),
+        ),
+      )
+      .all();
+    expect(ingredientEdits.map((row) => row.deltaBase)).toEqual([-1_000]);
+
+    const itemEdits = db
+      .select()
+      .from(schema.itemMovements)
+      .where(
+        and(
+          eq(schema.itemMovements.invoiceId, created.invoiceId),
+          eq(schema.itemMovements.kind, "purchase_edit"),
+        ),
+      )
+      .all();
+    expect(itemEdits.map((row) => row.deltaBase)).toEqual([3]);
+  });
+
+  it("aggregates duplicate targets and writes no movement when net quantity is unchanged", () => {
+    const created = receivePurchaseInvoice(
+      { db, sqlite },
+      {
+        supplierId: null,
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 1,
+            unitId: kiloId,
+            unitPrice: 30,
+          },
+        ],
+        user,
+      },
+    );
+
+    const result = updatePurchaseInvoice({ db, sqlite }, created.invoiceId, {
+      supplierId: null,
+      note: "تغيير بسيط",
+      lines: [
+        {
+          targetType: "ingredient",
+          targetId: ingredientId,
+          qty: 0.5,
+          unitId: kiloId,
+          unitPrice: 30,
+        },
+        {
+          targetType: "ingredient",
+          targetId: ingredientId,
+          qty: 0.5,
+          unitId: kiloId,
+          unitPrice: 30,
+        },
+      ],
+      user,
+    });
+
+    expect(result.totalCost).toBe(30);
+    expect(ingredientStockBase()).toBe(11_000);
+    const lines = db
+      .select()
+      .from(schema.purchaseInvoiceLines)
+      .where(eq(schema.purchaseInvoiceLines.invoiceId, created.invoiceId))
+      .all();
+    expect(lines).toHaveLength(2);
+    const edits = db
+      .select()
+      .from(schema.ingredientMovements)
+      .where(
+        and(
+          eq(schema.ingredientMovements.invoiceId, created.invoiceId),
+          eq(schema.ingredientMovements.kind, "purchase_edit"),
+        ),
+      )
+      .all();
+    expect(edits).toHaveLength(0);
+  });
+
+  it("rejects missing invoices and empty lines", () => {
+    expect(() =>
+      updatePurchaseInvoice({ db, sqlite }, 9_999, {
+        supplierId: null,
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 1,
+            unitId: kiloId,
+            unitPrice: 10,
+          },
+        ],
+        user,
+      }),
+    ).toThrow("الفاتورة غير موجودة");
+
+    const created = receivePurchaseInvoice(
+      { db, sqlite },
+      {
+        supplierId: null,
+        lines: [
+          {
+            targetType: "ingredient",
+            targetId: ingredientId,
+            qty: 1,
+            unitId: kiloId,
+            unitPrice: 10,
+          },
+        ],
+        user,
+      },
+    );
+    expect(() =>
+      updatePurchaseInvoice({ db, sqlite }, created.invoiceId, {
+        supplierId: null,
+        lines: [],
+        user,
+      }),
+    ).toThrow("أضف بنداً واحداً على الأقل");
+    expect(ingredientStockBase()).toBe(11_000);
   });
 });

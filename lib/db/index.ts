@@ -11,6 +11,7 @@ import { migrateOrderNumbers } from "./migrations/migrate-order-numbers";
 import { migratePaymentMethods } from "./migrations/migrate-payment-methods";
 import { migratePrinterAutoPrint } from "./migrations/migrate-printer-auto-print";
 import { migratePrinterVenueNullable } from "./migrations/migrate-printer-venue-nullable";
+import { migratePurchaseInvoices } from "./migrations/migrate-purchase-invoices";
 import { migrateSharedStaff } from "./migrations/migrate-shared-staff";
 import { migrateShiftCash } from "./migrations/migrate-shift-cash";
 import { migrateShiftExpenses } from "./migrations/migrate-shift-expenses";
@@ -115,6 +116,7 @@ function createDb() {
     migrateNullableMenuVenue(sqlite);
     migrateSharedStaff(sqlite);
     migrateOrderNumbers(sqlite);
+    migratePurchaseInvoices(sqlite);
     runSeedSafely(db);
     return db;
   } catch (error) {
@@ -369,7 +371,10 @@ function ensureSchema(sqlite: Database.Database) {
       total_cost REAL NOT NULL DEFAULT 0,
       created_by INTEGER REFERENCES users(id),
       created_by_name TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_by INTEGER REFERENCES users(id),
+      updated_by_name TEXT,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS purchase_invoice_lines (

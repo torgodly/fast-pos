@@ -320,7 +320,7 @@ export const ingredientMovements = sqliteTable(
     /** + in / − out, canonical base quantity (gram or piece). */
     deltaBase: integer("delta_base").notNull(),
     kind: text("kind", {
-      enum: ["purchase", "sale", "adjust", "invoice_edit", "cancel_return"],
+      enum: ["purchase", "purchase_edit", "sale", "adjust", "invoice_edit", "cancel_return"],
     }).notNull(),
     orderId: integer("order_id").references(() => orders.id),
     invoiceId: integer("invoice_id").references(() => purchaseInvoices.id),
@@ -346,7 +346,7 @@ export const itemMovements = sqliteTable(
     itemName: text("item_name").notNull(),
     deltaBase: integer("delta_base").notNull(),
     kind: text("kind", {
-      enum: ["purchase", "sale", "adjust", "invoice_edit", "cancel_return"],
+      enum: ["purchase", "purchase_edit", "sale", "adjust", "invoice_edit", "cancel_return"],
     }).notNull(),
     /** Snapshot of the unit used for this movement, when available. */
     unitName: text("unit_name"),
@@ -407,6 +407,9 @@ export const purchaseInvoices = sqliteTable("purchase_invoices", {
   createdAt: text("created_at")
     .notNull()
     .default(sql`(datetime('now'))`),
+  updatedBy: integer("updated_by").references(() => users.id),
+  updatedByName: text("updated_by_name"),
+  updatedAt: text("updated_at"),
 });
 
 export const purchaseInvoiceLines = sqliteTable("purchase_invoice_lines", {

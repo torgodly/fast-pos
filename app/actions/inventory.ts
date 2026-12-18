@@ -21,6 +21,7 @@ import {
   adjustItemStock as adjustItemStockCore,
   adjustStock,
   receivePurchaseInvoice,
+  updatePurchaseInvoice as updatePurchaseInvoiceCore,
 } from "@/lib/inventory/service";
 
 type ActionResult = { ok: true } | { error: string };
@@ -413,6 +414,67 @@ export async function createPurchaseInvoice(
   } catch (error) {
     const detail =
       error instanceof Error ? error.message : "تعذر حفظ فاتورة المشتريات";
+    try {
+      recordSessionAudit(session, {
+        kind: "purchase",
+        success: false,
+        detail,
+      });
+    } catch {
+      /* audit is best-effort */
+    }
+    return { error: detail };
+  }
+}
+
+export async function updatePurchaseInvoice(
+  invoiceId: number,
+  payload: PurchaseInvoicePayload,
+): Promise<CreatePurchaseResult> {
+  const session = await assertAdmin();
+  if (!Number.isInteger(invoiceId) || invoiceId <= 0) {
+    return { error: "الفاتورة غير موجودة" };
+  }
+
+  const lines = Array.isArray(payload?.lines) ? payload.lines : [];
+  if (lines.length === 0) return { error: "أضف بنداً واحداً على الأقل" };
+  if (lines.length > 200) return { error: "عدد البنود كبير جداً" };
+
+  const supplierId =
+    typeof payload.supplierId === "number" && payload.supplierId > 0
+      ? payload.supplierId
+      : null;
+  if (supplierId) {
+    const supplier = db
+      .select({ id: suppliers.id })
+      .from(suppliers)
+      .where(eq(suppliers.id, supplierId))
+      .get();
+    if (!supplier) return { error: "المورد غير موجود" };
+  }
+
+  try {
+    const result = updatePurchaseInvoiceCore(invoiceId, {
+      supplierId,
+      invoiceNumber: payload.invoiceNumber ?? null,
+      note: payload.note ?? null,
+      lines,
+      user: inventoryUser(session),
+    });
+    recordSessionAudit(session, {
+      kind: "purchase",
+      success: true,
+      detail: `تعديل فاتورة مشتريات #${result.invoiceId} — ${result.totalCost.toFixed(2)}`,
+    });
+    revalidatePurchases(result.invoiceId);
+    return {
+      ok: true,
+      invoiceId: result.invoiceId,
+      totalCost: result.totalCost,
+    };
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "تعذر تعديل فاتورة المشتريات";
     try {
       recordSessionAudit(session, {
         kind: "purchase",
